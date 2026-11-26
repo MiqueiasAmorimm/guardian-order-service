@@ -74,6 +74,7 @@ public class CreateOrderUseCaseTest {
         when(catalogClient.getProduct(any())).thenThrow(new IllegalArgumentException("Product not found"));
 
         assertThrows(IllegalArgumentException.class, () -> createOrderUseCase.execute(request));
+        verifyNoInteractions(transactionTemplate, orderRepository, kafkaTemplate);
     }
 
     @Test
