@@ -32,6 +32,7 @@ The project follows a layered architecture with clear separation of concerns:
 - **Environment variables** — credentials and URLs configured via environment variables
 - **OrderStatus enum with transition validation** — prevents invalid status changes and out-of-order event handling (see DECISIONS.md)
 - **Order moves to `AWAITING_PAYMENT` before it is saved and published** — the state is already correct when the payment-service answers
+- **Catalog call outside the transaction** — `TransactionTemplate` limits the transaction to the database work, so a slow catalog-service does not hold a database connection
 - **Apache Kafka** — order-service publishes `order.created` and consumes `payment.approved`, so it never waits for the payment-service
 - **Own copy of `PaymentApprovedEvent`** — no shared code with payment-service; only the JSON contract connects them
 
@@ -115,8 +116,8 @@ Returns `200 OK` with the updated order, or `400 Bad Request` if the status tran
 This service communicates with **catalog-service** via REST:
 
 POST /orders
-→ Retrieves the product and its price: GET http://localhost:8081/products/{productId}
-→ Creates the order, moves it to `AWAITING_PAYMENT`, saves it and publishes `order.created` to Kafka
+→ Retrieves the product and its price: GET http://localhost:8081/products/{productId} (before any transaction is opened)
+→ Creates the order, moves it to `AWAITING_PAYMENT`, saves it and publishes `order.created` to Kafka, inside one transaction
 → If the product is not found (404 from catalog-service): returns 400 Bad Request
 → If catalog-service is unreachable or fails (connection error, 5xx): returns 503 Service Unavailable
 
@@ -143,14 +144,14 @@ An approval for an order that is already `APPROVED` is ignored with a warning. O
 - The Kafka consumer has no automated test yet. The move to `AWAITING_PAYMENT`, `ApproveOrderUseCase`, the transition rules and `CatalogClient` have unit tests.
 - `payment.rejected` is not consumed yet.
 - Saving the order and publishing the event are not atomic (planned: transactional outbox).
-- The catalog call runs inside the `@Transactional` method of `CreateOrderUseCase`, holding a database connection while it waits.
+- A slow catalog-service still holds a request thread for up to the read timeout. It no longer holds a database connection, but that was checked by unit tests only, not under load.
 - No retry or circuit breaker for catalog-service failures. Any non-404 failure of the catalog call (including other 4xx) is reported as 503.
 
 ## Testing
 
 Unit tests implemented with JUnit 5 and Mockito, covering the use cases, the order status transition rules and the catalog client (15 tests):
 
-- `CreateOrderUseCase` — product exists (the order comes back as `AWAITING_PAYMENT`), product not found (exception), and the published `order.created` event carries the order total (price × quantity) and the currency
+- `CreateOrderUseCase` — product exists (the order comes back as `AWAITING_PAYMENT`), product not found (exception, and no transaction is opened, nothing is saved and nothing is published), and the published `order.created` event carries the order total (price × quantity) and the currency
 - `GetOrderByIdUseCase` — order found and order not found
 - `GetAllOrdersUseCase` — returns all orders
 - `UpdateOrderStatusUseCase` — status updated successfully and order not found
