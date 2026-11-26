@@ -144,7 +144,7 @@ An approval for an order that is already `APPROVED` is ignored with a warning. O
 - The Kafka consumer has no automated test yet. The move to `AWAITING_PAYMENT`, `ApproveOrderUseCase`, the transition rules and `CatalogClient` have unit tests.
 - `payment.rejected` is not consumed yet.
 - Saving the order and publishing the event are not atomic (planned: transactional outbox).
-- A slow catalog-service still holds a request thread for up to the read timeout. It no longer holds a database connection, but that was checked by unit tests only, not under load.
+- A slow catalog-service still holds a request thread for up to the read timeout, but no database connection. Checked by hand with a pool of 2 connections and three slow `POST /orders`: `GET /orders` kept answering in 0.03 s (4.7 s with the previous `@Transactional` version). Single runs, not an automated test.
 - No retry or circuit breaker for catalog-service failures. Any non-404 failure of the catalog call (including other 4xx) is reported as 503.
 
 ## Testing
