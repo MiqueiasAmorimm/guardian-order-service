@@ -4,7 +4,6 @@ import com.guardian.order_service.domain.model.Order;
 import com.guardian.order_service.domain.model.OrderStatus;
 import com.guardian.order_service.infrastructure.CatalogClient;
 import com.guardian.order_service.infrastructure.ProductInfo;
-import com.guardian.order_service.infrastructure.event.OrderCreatedEvent;
 import com.guardian.order_service.infrastructure.repository.OrderRepository;
 import com.guardian.order_service.web.dto.CreateOrderRequest;
 import org.junit.jupiter.api.BeforeEach;
@@ -14,7 +13,12 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.kafka.core.KafkaTemplate;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.guardian.order_service.infrastructure.outbox.OutboxEvent;
+import com.guardian.order_service.infrastructure.outbox.OutboxEventRepository;
+import org.mockito.Spy;
+
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -23,7 +27,6 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
@@ -35,8 +38,10 @@ public class CreateOrderUseCaseTest {
     private CatalogClient catalogClient;
 
     @Mock
-    private KafkaTemplate<String, OrderCreatedEvent> kafkaTemplate;
+    private OutboxEventRepository outboxEventRepository;
 
+    @Spy
+    private ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
     @Mock
     TransactionTemplate transactionTemplate;
 
@@ -74,7 +79,7 @@ public class CreateOrderUseCaseTest {
         when(catalogClient.getProduct(any())).thenThrow(new IllegalArgumentException("Product not found"));
 
         assertThrows(IllegalArgumentException.class, () -> createOrderUseCase.execute(request));
-        verifyNoInteractions(transactionTemplate, orderRepository, kafkaTemplate);
+        verifyNoInteractions(transactionTemplate, orderRepository, outboxEventRepository);
     }
 
     @Test
@@ -86,12 +91,12 @@ public class CreateOrderUseCaseTest {
         when(orderRepository.save(any(Order.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         createOrderUseCase.execute(request);
+        ArgumentCaptor<OutboxEvent> captor = ArgumentCaptor.forClass(OutboxEvent.class);
+        verify(outboxEventRepository).save(captor.capture());
+        OutboxEvent saved = captor.getValue();
 
-        ArgumentCaptor<OrderCreatedEvent> captor = ArgumentCaptor.forClass(OrderCreatedEvent.class);
-        verify(kafkaTemplate).send(eq("order.created"), captor.capture());
-        OrderCreatedEvent event = captor.getValue();
-
-        assertEquals(new BigDecimal("59.70"), event.getAmount());
-        assertEquals("BRL", event.getCurrency());
+        assertEquals("order.created", saved.getTopic());
+        assertTrue(saved.getPayload().contains("59.70"));
+        assertTrue(saved.getPayload().contains("BRL"));
     }
 }
