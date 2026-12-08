@@ -1,6 +1,6 @@
 # Guardian — Order Service
 
-Microservice responsible for order management in an event-driven e-commerce system. Communicates with the catalog-service to validate product existence and get its price before creating an order, publishes `order.created` to Kafka, and consumes `payment.approved` to update the order status.
+Microservice responsible for order management in an event-driven e-commerce system. Communicates with the catalog-service to validate product existence and get its price before creating an order, publishes `order.created` to Kafka (through a transactional outbox), and consumes `payment.approved` to update the order status.
 
 ## Tech Stack
 
@@ -20,7 +20,7 @@ The project follows a layered architecture with clear separation of concerns:
 
 - **domain** → `Order` entity with business rules, `OrderStatus` enum and `OrderStatusTransitionValidator`
 - **application** → use cases representing system actions
-- **infrastructure** → JPA repository, HTTP client (`CatalogClient`), and Kafka (`OrderCreatedEvent`, `PaymentApprovedEvent`, `PaymentApprovedConsumer`)
+- **infrastructure** → JPA repository, HTTP client (`CatalogClient`), outbox (`OutboxEvent`, `OutboxEventRepository`, `OutboxRelay`), and Kafka (`OrderCreatedEvent`, `PaymentApprovedEvent`, `PaymentApprovedConsumer`)
 - **web** → REST controllers, DTOs, and global error handling
 
 ### Technical Decisions
@@ -33,6 +33,7 @@ The project follows a layered architecture with clear separation of concerns:
 - **OrderStatus enum with transition validation** — prevents invalid status changes and out-of-order event handling (see DECISIONS.md)
 - **Order moves to `AWAITING_PAYMENT` before it is saved and published** — the state is already correct when the payment-service answers
 - **Catalog call outside the transaction** — `TransactionTemplate` limits the transaction to the database work, so a slow catalog-service does not hold a database connection
+- **Transactional outbox** — the order and its `order.created` event are saved in the same database transaction, and a relay publishes the event to Kafka afterwards, so neither can be lost without the other
 - **Apache Kafka** — order-service publishes `order.created` and consumes `payment.approved`, so it never waits for the payment-service
 - **Own copy of `PaymentApprovedEvent`** — no shared code with payment-service; only the JSON contract connects them
 
@@ -117,13 +118,13 @@ This service communicates with **catalog-service** via REST:
 
 POST /orders
 → Retrieves the product and its price: GET http://localhost:8081/products/{productId} (before any transaction is opened)
-→ Creates the order, moves it to `AWAITING_PAYMENT`, saves it and publishes `order.created` to Kafka, inside one transaction
+→ Creates the order, moves it to `AWAITING_PAYMENT` and saves it together with an `order.created` event in the outbox table, inside one transaction
 → If the product is not found (404 from catalog-service): returns 400 Bad Request
 → If catalog-service is unreachable or fails (connection error, 5xx): returns 503 Service Unavailable
 
 This service also uses **Apache Kafka**:
 
-- **Publishes** `order.created` — after an order is created. It carries the order ID, the order total (price × quantity), the currency and a timestamp. Consumed by payment-service.
+- **Publishes** `order.created` — through the outbox: the event is saved with the order, and a relay publishes it to Kafka about once a second. It carries the order ID, the order total (price × quantity), the currency and a timestamp. Consumed by payment-service.
 - **Consumes** `payment.approved` — published by payment-service when a payment is approved. The order is moved to `APPROVED` by `ApproveOrderUseCase`.
 
 Example `payment.approved` payload:
@@ -141,23 +142,24 @@ An approval for an order that is already `APPROVED` is ignored with a warning. O
 
 ## Known limitations
 
-- The Kafka consumer has no automated test yet. The move to `AWAITING_PAYMENT`, `ApproveOrderUseCase`, the transition rules and `CatalogClient` have unit tests.
+- The Kafka consumer has no automated test yet. The move to `AWAITING_PAYMENT`, `ApproveOrderUseCase`, the transition rules, `CatalogClient` and `OutboxRelay` have unit tests.
 - `payment.rejected` is not consumed yet.
-- Saving the order and publishing the event are not atomic (planned: transactional outbox).
+- The outbox was checked by hand end to end, but there is no integration test with a real Kafka and Postgres yet. Published outbox rows are never deleted, and with more than one instance the same event could be sent twice (the payment-service consumer is idempotent).
 - A slow catalog-service still holds a request thread for up to the read timeout, but no database connection. Checked by hand with a pool of 2 connections and three slow `POST /orders`: `GET /orders` kept answering in 0.03 s (4.7 s with the previous `@Transactional` version). Single runs, not an automated test.
 - No retry or circuit breaker for catalog-service failures. Any non-404 failure of the catalog call (including other 4xx) is reported as 503.
 
 ## Testing
 
-Unit tests implemented with JUnit 5 and Mockito, covering the use cases, the order status transition rules and the catalog client (15 tests):
+Unit tests implemented with JUnit 5 and Mockito, covering the use cases, the order status transition rules, the catalog client and the outbox relay (18 tests):
 
-- `CreateOrderUseCase` — product exists (the order comes back as `AWAITING_PAYMENT`), product not found (exception, and no transaction is opened, nothing is saved and nothing is published), and the published `order.created` event carries the order total (price × quantity) and the currency
+- `CreateOrderUseCase` — product exists (the order comes back as `AWAITING_PAYMENT`), product not found (exception, and no transaction is opened, nothing is saved and nothing is published), and the `order.created` event saved in the outbox carries the order total (price × quantity) and the currency
 - `GetOrderByIdUseCase` — order found and order not found
 - `GetAllOrdersUseCase` — returns all orders
 - `UpdateOrderStatusUseCase` — status updated successfully and order not found
 - `ApproveOrderUseCase` — an already approved order is ignored (nothing is saved), and an order awaiting payment is approved and saved
 - `OrderStatusTransitionValidator` — allows `CREATED → AWAITING_PAYMENT` and `AWAITING_PAYMENT → APPROVED`, and refuses `CREATED → APPROVED`
 - `CatalogClient` — catalog down becomes `CatalogUnavailableException` (503), and a 404 from the catalog becomes `IllegalArgumentException` (400)
+- `OutboxRelay` — an event is marked as published and saved only after Kafka confirms; if Kafka fails the event is not marked, and the cycle stops at the first failure to keep the order
 
 Run tests:
 ```bash

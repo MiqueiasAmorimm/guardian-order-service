@@ -61,13 +61,15 @@ When designing the order.created event payload, compared three approaches: (1) t
 
 Chose (1). Option (2) reintroduces a synchronous dependency in the middle of an otherwise asynchronous flow, defeating the resilience Kafka is meant to provide — if catalog-service is down, payment processing would block even though the event already arrived. Option (3) is the most resilient long-term but adds real complexity (a second consumer, a local database, eventual consistency) that isn't justified yet at this stage. Charging the price captured at order creation time is also the correct business behavior — a customer should pay what they saw when they bought, not a price that changed later.
 
-The first version of the event published the unit price instead of the order total (price × quantity). It was caught by reading the end-to-end logs: the unit tests mock the Kafka producer and never check the published value. The event now carries the total. A unit test now captures the event sent to Kafka and checks the total (19.90 × 3 = 59.70) and the currency; removing the multiplication makes it fail with `expected: <59.70> but was: <19.90>`. There is still no integration test with a real Kafka.
+The first version of the event published the unit price instead of the order total (price × quantity). It was caught by reading the end-to-end logs: the unit tests mock the Kafka producer and never check the published value. The event now carries the total. A unit test now captures the event saved for publishing and checks the total (19.90 × 3 = 59.70) and the currency; removing the multiplication makes it fail with `expected: <59.70> but was: <19.90>`. There is still no integration test with a real Kafka.
 
 ## JSON Serializer for Kafka Producer Values
 
 Spring Kafka defaults to StringSerializer for both keys and values when only `bootstrap-servers` is configured. Publishing an `OrderCreatedEvent` object with the default serializer failed with a `ClassCastException`, since the object cannot be cast to `String`.
 
-Configured `spring.kafka.producer.value-serializer` to `JsonSerializer`, which converts the event object to JSON before sending — the same approach already used for REST API responses via Jackson. The key serializer remains `StringSerializer`, since no explicit message key is used yet.
+Configured `spring.kafka.producer.value-serializer` to `JsonSerializer`, which converts the event object to JSON before sending — the same approach already used for REST API responses via Jackson. The key serializer remained `StringSerializer`; at that point no explicit message key was used.
+
+Update: since the outbox (see "Transactional Outbox: Saving and Publishing Without Losing Events"), the producer value serializer is `StringSerializer`. The payload is already JSON text, built with Spring's `ObjectMapper` when the order is saved, and sending it through `JsonSerializer` would encode it a second time. The key is now the order ID. The JSON contract with payment-service was checked end to end, including the `Instant` format.
 
 ## Kafka in KRaft Mode (No Zookeeper)
 
@@ -87,7 +89,7 @@ The state machine only allows `AWAITING_PAYMENT → APPROVED`, but orders were c
 
 Considered four options: (A) create the order directly in `AWAITING_PAYMENT`; (B) create it in `CREATED`, call `updateStatus(AWAITING_PAYMENT)` and save once; (C) save in `CREATED`, move, and save again; (D) relax the validator to allow `CREATED → APPROVED`. Chose (B), inside a transaction opened with `TransactionTemplate`. It goes through the validator, writes once, and the event is published with the right state. (A) leaves `CREATED` unused and skips the transition rule; (C) doubles the writes and can leave an order stuck in `CREATED`; (D) discards the rule the state machine exists to enforce.
 
-Trade-offs: `CREATED` never reaches the database, and orders created before this change stay in `CREATED`. The transaction only covers the database: the event is sent before the transaction commits, so the event can leave and the commit still fail, or the commit can succeed and the send fail. The transactional outbox is the planned fix. A unit test checks that a newly created order comes back as `AWAITING_PAYMENT`; removing the transition makes it fail with `expected: <AWAITING_PAYMENT> but was: <CREATED>`.
+Trade-offs: `CREATED` never reaches the database, and orders created before this change stay in `CREATED`. The transaction only covers the database, so sending the event inside it left a gap: the event could leave and the commit still fail, or the commit could succeed and the send fail. That gap was closed afterwards with a transactional outbox (see "Transactional Outbox: Saving and Publishing Without Losing Events"). A unit test checks that a newly created order comes back as `AWAITING_PAYMENT`; removing the transition makes it fail with `expected: <AWAITING_PAYMENT> but was: <CREATED>`.
 
 ## Consuming payment.approved with a Local Copy of the Event
 
@@ -111,12 +113,26 @@ Trade-offs: any 4xx other than 404 also ends up as 503, which is a simplificatio
 
 `CreateOrderUseCase.execute` was annotated with `@Transactional`, so the HTTP call to catalog-service ran inside the transaction. A transaction holds a database connection from the pool until it ends, which means a slow catalog-service kept a connection occupied while the thread only waited for the network. With a small pool (Hikari defaults to 10), a few slow calls are enough to use every connection, and then even requests that never touch the catalog, like `GET /orders`, wait for a connection. A slow dependency is worse than a stopped one: a stopped one fails fast, a slow one holds resources.
 
-Now the catalog call comes first and the database work (create, change status, save, publish) runs inside `transactionTemplate.execute(...)`. The catalog call is only a read, so there is nothing to undo if the transaction fails afterwards.
+Now the catalog call comes first and the database work (create, change status, save the order and its outbox event) runs inside `transactionTemplate.execute(...)`. The catalog call is only a read, so there is nothing to undo if the transaction fails afterwards.
 
 Considered two ways of narrowing the transaction: (A) `TransactionTemplate` inside the use case, and (B) moving the database part to a separate bean with `@Transactional`. Chose (A). `@Transactional` works through a Spring proxy, so a method called from another method of the same class skips the proxy and no transaction starts, without any error. `TransactionTemplate` makes the boundary explicit in the code, needs no extra class, and Spring Boot configures it automatically.
 
-Trade-offs: the Kafka send is still inside the transaction callback, so the save/publish gap described above (and the planned outbox) is unchanged. A slow catalog-service still holds a request thread for up to the read timeout, and there is no retry or circuit breaker.
+Trade-offs: a slow catalog-service still holds a request thread for up to the read timeout, and there is no retry or circuit breaker. (When this change was made, the Kafka send was still inside the transaction callback; the outbox section below replaced it.)
 
 The unit tests prove the order of the calls: when the catalog fails, `verifyNoInteractions` checks that no transaction was opened, nothing was saved and nothing was published, and moving the catalog call back inside the lambda makes that test fail.
 
 The behavior was also measured by hand, with the connection pool limited to 2 (`SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE=2`) and `CATALOG_SERVICE_URL` pointing to an address that accepts the connection and never answers, so each catalog call ended at the 5 s read timeout. Three simultaneous `POST /orders` were sent and, one second later, one `GET /orders`. With the catalog call outside the transaction, the `GET` took 0.03 s (0.04 s when alone) and the three POSTs answered 503 after about 5 s. With the previous `@Transactional` version, the `GET` took 4.7 s, because the slow calls held both connections, and the third POST waited for a free connection and then for its own timeout: 10.1 s. These were single runs on a development machine, not a load test.
+
+## Transactional Outbox: Saving and Publishing Without Losing Events
+
+Saving the order and calling `kafkaTemplate.send(...)` in the same method looks atomic, but the database and Kafka are two systems, and no transaction covers both. Two failures were possible: the event leaves and the commit fails (a payment for an order that does not exist), or the commit succeeds and the send fails (an order stuck in `AWAITING_PAYMENT` forever).
+
+Now `CreateOrderUseCase` saves the order and an `OutboxEvent` in the same database transaction. The `outbox_events` table (migration V3) holds the topic, the order ID, the JSON payload, `created_at` and `published_at` (empty until published), with an index only on the pending rows. A separate `OutboxRelay` runs every second, reads up to 50 pending events in creation order, sends each one to Kafka with the order ID as the message key, waits for Kafka to confirm (up to 5 s) and only then sets `published_at`. On a failure it stops the cycle and tries again in the next one, so events keep their order.
+
+Delivery is at-least-once: if the application stops between the send and the update, the event is sent again. That is acceptable because the payment-service consumer is idempotent.
+
+Considered: (A) keeping the send inside the transaction, which does not fix the gap; (B) sending after the commit, which fixes the first failure but loses the event if the send fails or the application stops right after the commit; (C) change data capture with Debezium, which removes the polling but adds infrastructure that is not justified yet. Chose the outbox with a polling relay.
+
+Trade-offs: the polling adds some latency. In one manual run, the event was published about 1.8 s after being saved and the order reached `APPROVED` about 4.5 s after creation (single run, not a measurement). Published rows are never deleted, so the table grows. With more than one instance, two relays could send the same event (no row locking); the idempotent consumer keeps it correct, but it is wasteful.
+
+The relay has three unit tests: a confirmed event is marked as published and saved; when Kafka fails, the event is not marked and not saved; and after a failure the cycle stops, so later events are not sent ahead of it. Moving `markAsPublished()` before the send, or removing the `return` in the failure path, makes the corresponding test fail. The flow was also checked by hand with the three services running: the order went from `AWAITING_PAYMENT` to `APPROVED` and the outbox row got its `published_at`. There is still no integration test with a real Kafka and Postgres.
