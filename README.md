@@ -13,6 +13,7 @@ Microservice responsible for order management in an event-driven e-commerce syst
 - Lombok
 - RestTemplate
 - Apache Kafka (Spring Kafka)
+- Testcontainers (integration tests)
 
 ## Architecture
 
@@ -144,7 +145,7 @@ An approval for an order that is already `APPROVED` is ignored with a warning. O
 
 - The Kafka consumer has no automated test yet. The move to `AWAITING_PAYMENT`, `ApproveOrderUseCase`, the transition rules, `CatalogClient` and `OutboxRelay` have unit tests.
 - `payment.rejected` is not consumed yet.
-- The outbox was checked by hand end to end, but there is no integration test with a real Kafka and Postgres yet. Published outbox rows are never deleted, and with more than one instance the same event could be sent twice (the payment-service consumer is idempotent).
+- The outbox has integration tests with a real PostgreSQL and Kafka (Testcontainers), but the full cycle with payment-service was only checked by hand. Published outbox rows are never deleted, and with more than one instance the same event could be sent twice (the payment-service consumer is idempotent).
 - A slow catalog-service still holds a request thread for up to the read timeout, but no database connection. Checked by hand with a pool of 2 connections and three slow `POST /orders`: `GET /orders` kept answering in 0.03 s (4.7 s with the previous `@Transactional` version). Single runs, not an automated test.
 - No retry or circuit breaker for catalog-service failures. Any non-404 failure of the catalog call (including other 4xx) is reported as 503.
 
@@ -161,14 +162,22 @@ Unit tests implemented with JUnit 5 and Mockito, covering the use cases, the ord
 - `CatalogClient` — catalog down becomes `CatalogUnavailableException` (503), and a 404 from the catalog becomes `IllegalArgumentException` (400)
 - `OutboxRelay` — an event is marked as published and saved only after Kafka confirms; if Kafka fails the event is not marked, and the cycle stops at the first failure to keep the order
 
+Integration tests (3 tests) use Testcontainers with a real PostgreSQL 16 and a real Kafka. Only `CatalogClient` is mocked:
+
+- `IntegrationSetupTest` — the application starts against the real containers and the Flyway migrations are applied
+- `OrderOutboxIntegrationTest` — creating an order saves it as `AWAITING_PAYMENT` and the `order.created` event reaches the Kafka topic with the order ID as key, the order total and the currency, and the outbox row gets its `published_at`
+- `OrderOutboxIntegrationTest` — with Kafka paused, the order is still saved and the event stays unpublished; when Kafka comes back, the event is published and marked
+
 Run tests:
 ```bash
 ./mvnw test
 ```
 
+The integration tests need Docker running. The first run downloads the PostgreSQL and Kafka images.
+
 ## CI
 
-GitHub Actions runs all unit tests automatically on every push to master.
+GitHub Actions runs all tests, unit and integration, automatically on every push to master.
 
 ## Related repositories
 

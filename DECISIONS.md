@@ -38,7 +38,7 @@ Custom exception that extends RuntimeException. Used when a resource does not ex
 Database credentials and catalog-service URL configured via environment variables with default values for local development.
 
 ## Separate Spring profiles (dev/test)
-`dev` profile connects to PostgreSQL. `test` profile uses H2 in-memory database for unit tests — no external dependencies needed.
+`dev` profile connects to PostgreSQL. `test` profile uses H2 in-memory database for unit tests — no external dependencies needed. The integration tests use the `dev` profile together with an `integration` profile, against real containers (see "Integration Tests with Testcontainers").
 
 ## Pagination on GET /orders
 Returns orders in pages instead of all at once. Prevents performance issues with large datasets.
@@ -61,7 +61,7 @@ When designing the order.created event payload, compared three approaches: (1) t
 
 Chose (1). Option (2) reintroduces a synchronous dependency in the middle of an otherwise asynchronous flow, defeating the resilience Kafka is meant to provide — if catalog-service is down, payment processing would block even though the event already arrived. Option (3) is the most resilient long-term but adds real complexity (a second consumer, a local database, eventual consistency) that isn't justified yet at this stage. Charging the price captured at order creation time is also the correct business behavior — a customer should pay what they saw when they bought, not a price that changed later.
 
-The first version of the event published the unit price instead of the order total (price × quantity). It was caught by reading the end-to-end logs: the unit tests mock the Kafka producer and never check the published value. The event now carries the total. A unit test now captures the event saved for publishing and checks the total (19.90 × 3 = 59.70) and the currency; removing the multiplication makes it fail with `expected: <59.70> but was: <19.90>`. There is still no integration test with a real Kafka.
+The first version of the event published the unit price instead of the order total (price × quantity). It was caught by reading the end-to-end logs: the unit tests mock the Kafka producer and never check the published value. The event now carries the total. A unit test now captures the event saved for publishing and checks the total (19.90 × 3 = 59.70) and the currency; removing the multiplication makes it fail with `expected: <59.70> but was: <19.90>`. The integration test with a real Kafka also checks this total in the published JSON (see "Integration Tests with Testcontainers").
 
 ## JSON Serializer for Kafka Producer Values
 
@@ -135,4 +135,16 @@ Considered: (A) keeping the send inside the transaction, which does not fix the 
 
 Trade-offs: the polling adds some latency. In one manual run, the event was published about 1.8 s after being saved and the order reached `APPROVED` about 4.5 s after creation (single run, not a measurement). Published rows are never deleted, so the table grows. With more than one instance, two relays could send the same event (no row locking); the idempotent consumer keeps it correct, but it is wasteful.
 
-The relay has three unit tests: a confirmed event is marked as published and saved; when Kafka fails, the event is not marked and not saved; and after a failure the cycle stops, so later events are not sent ahead of it. Moving `markAsPublished()` before the send, or removing the `return` in the failure path, makes the corresponding test fail. The flow was also checked by hand with the three services running: the order went from `AWAITING_PAYMENT` to `APPROVED` and the outbox row got its `published_at`. There is still no integration test with a real Kafka and Postgres.
+The relay has three unit tests: a confirmed event is marked as published and saved; when Kafka fails, the event is not marked and not saved; and after a failure the cycle stops, so later events are not sent ahead of it. Moving `markAsPublished()` before the send, or removing the `return` in the failure path, makes the corresponding test fail. The flow was also checked by hand with the three services running: the order went from `AWAITING_PAYMENT` to `APPROVED` and the outbox row got its `published_at`. Integration tests with a real PostgreSQL and Kafka now cover both the normal flow and a Kafka outage (see "Integration Tests with Testcontainers").
+
+## Integration Tests with Testcontainers
+
+The unit tests mock Kafka and the repository, so they cannot show that the outbox works end to end: that the migration runs, that the JSON reaches the topic with the right key, or that an event survives a Kafka outage. The integration tests start a real PostgreSQL 16 and a real Kafka (`apache/kafka:3.8.0`) with Testcontainers and connect them to the application with `@ServiceConnection`.
+
+Considered H2 with an embedded Kafka. H2 would skip the Flyway migrations and differs from PostgreSQL, and an embedded Kafka is not the real broker. Chose real containers. The tests run with the `dev` and `integration` profiles: `integration` turns Flyway back on and sets `ddl-auto=validate`, so Hibernate checks the entities against the tables Flyway created. Only `CatalogClient` is mocked.
+
+There are three tests. `IntegrationSetupTest` checks that the application starts and the migrations are applied. `OrderOutboxIntegrationTest` has two: in the first, creating an order saves it as `AWAITING_PAYMENT`, the `order.created` event arrives in the topic with the order ID as key, the total (19.90 × 3 = 59.70) and the currency, and the outbox row gets its `published_at`. In the second, the Kafka container is paused with `docker pause`: the order is still saved, the event stays unpublished for 5 seconds, and after the container is unpaused the event is published and marked. The container is paused and not stopped because a restart changes the mapped port.
+
+Both scenarios were checked by breaking the code on purpose. Replacing the message key with a constant made the first test time out waiting for the message. Marking the event as published before sending it made the second test fail with `expected: 0 but was: 1`, while the first test stayed green, because the wrong order only shows when Kafka is down.
+
+Trade-offs: the tests need Docker. The first run downloads the images (about 4 minutes here), and later runs take 1 to 2 minutes. When Kafka is paused, the producer may deliver a message the relay already gave up on, so the same event can arrive twice; the test only requires that it arrives at least once and does not count duplicates. They do not cover the payment-service consumer or the full cycle between services, which was only checked by hand. The containers are started per test class, so adding more classes with the same Spring configuration may require sharing them.
